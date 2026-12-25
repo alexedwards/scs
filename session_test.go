@@ -419,3 +419,115 @@ func TestMultipleWrites(t *testing.T) {
 		t.Errorf("want %q; got %q", "", body)
 	}
 }
+
+type commitErrorStore struct {
+	Store
+	err error
+}
+
+func (s *commitErrorStore) Commit(token string, b []byte, expiry time.Time) error {
+	return s.err
+}
+
+func TestLoadAndSaveCommitError(t *testing.T) {
+	t.Parallel()
+
+	commitErr := errors.New("store commit failed")
+
+	tests := []struct {
+		name    string
+		handler http.HandlerFunc
+	}{
+		{
+			name: "during Write",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.Write([]byte("first"))
+				w.Write([]byte("second"))
+			},
+		},
+		{
+			name: "during WriteHeader followed by Write",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusCreated)
+				w.Write([]byte("body"))
+			},
+		},
+		{
+			name: "during Write followed by WriteHeader",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.Write([]byte("body"))
+				w.WriteHeader(http.StatusCreated)
+			},
+		},
+		{
+			name: "without handler response write",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			sessionManager := New()
+			sessionManager.Store = &commitErrorStore{Store: sessionManager.Store, err: commitErr}
+
+			var errorCalls int
+			var gotErr error
+			sessionManager.ErrorFunc = func(w http.ResponseWriter, r *http.Request, err error) {
+				errorCalls++
+				gotErr = err
+				http.Error(w, "custom error", http.StatusInternalServerError)
+			}
+
+			handler := sessionManager.LoadAndSave(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				sessionManager.Put(r.Context(), "foo", "bar")
+				tc.handler(w, r)
+			}))
+
+			rr := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			handler.ServeHTTP(rr, req)
+
+			if errorCalls != 1 {
+				t.Fatalf("ErrorFunc called %d times; want 1", errorCalls)
+			}
+			if gotErr != commitErr {
+				t.Fatalf("ErrorFunc got %v; want %v", gotErr, commitErr)
+			}
+			if rr.Code != http.StatusInternalServerError {
+				t.Errorf("got status %d; want %d", rr.Code, http.StatusInternalServerError)
+			}
+			if rr.Body.String() != "custom error\n" {
+				t.Errorf("got body %q; want %q", rr.Body.String(), "custom error\n")
+			}
+			if cookie := rr.Header().Get("Set-Cookie"); cookie != "" {
+				t.Errorf("got Set-Cookie %q; want empty", cookie)
+			}
+		})
+	}
+}
+
+func TestLoadAndSaveUncommittedModificationPanics(t *testing.T) {
+	t.Parallel()
+
+	sessionManager := New()
+
+	handler := sessionManager.LoadAndSave(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("ok"))
+		sessionManager.Put(r.Context(), "foo", "bar")
+	}))
+
+	defer func() {
+		r := recover()
+		if r != ErrUncommittedModification {
+			t.Fatalf("got panic %v; want %v", r, ErrUncommittedModification)
+		}
+	}()
+
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	handler.ServeHTTP(rr, req)
+}

@@ -164,6 +164,10 @@ func (s *SessionManager) LoadAndSave(next http.Handler) http.Handler {
 
 		next.ServeHTTP(sw, sr)
 
+		if sw.commitFailed {
+			return
+		}
+
 		if !sw.responseWritten {
 			err := s.commitAndAddSessionCookie(w, sr)
 			if err != nil {
@@ -246,14 +250,20 @@ type sessionResponseWriter struct {
 	request         *http.Request
 	sessionManager  *SessionManager
 	responseWritten bool
+	commitFailed    bool
 }
 
 func (sw *sessionResponseWriter) Write(b []byte) (int, error) {
+	if sw.commitFailed {
+		return 0, nil
+	}
+
 	if !sw.responseWritten {
 		sw.responseWritten = true
 
 		err := sw.sessionManager.commitAndAddSessionCookie(sw.ResponseWriter, sw.request)
 		if err != nil {
+			sw.commitFailed = true
 			sw.sessionManager.ErrorFunc(sw.ResponseWriter, sw.request, err)
 			return 0, nil
 		}
@@ -263,11 +273,16 @@ func (sw *sessionResponseWriter) Write(b []byte) (int, error) {
 }
 
 func (sw *sessionResponseWriter) WriteHeader(code int) {
+	if sw.commitFailed {
+		return
+	}
+
 	if !sw.responseWritten {
 		sw.responseWritten = true
 
 		err := sw.sessionManager.commitAndAddSessionCookie(sw.ResponseWriter, sw.request)
 		if err != nil {
+			sw.commitFailed = true
 			sw.sessionManager.ErrorFunc(sw.ResponseWriter, sw.request, err)
 			return
 		}
